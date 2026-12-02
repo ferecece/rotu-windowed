@@ -40,6 +40,7 @@ static HINSTANCE        g_self = NULL;
 static CRITICAL_SECTION g_lock;
 static int  g_debug = 0;
 static int  g_vsync = 0;  // OFF by default: this game loads one chunk per FRAME, so vsync makes loads ~2x slower. yes really
+                          // 2 = vsync everywhere EXCEPT loading screens (see "smart vsync" below)
 static int  g_w = 0, g_h = 0;          // client size = backbuffer = game resolution. ALL THREE. ALWAYS. or it crashes.
 static HWND g_hwnd = NULL;
 static volatile LONG g_styled = 0;
@@ -207,7 +208,7 @@ static void ForceWindowed(D3DPRESENT_PARAMETERS* p)
     p->BackBufferCount            = p->BackBufferCount ? p->BackBufferCount : 1;
     p->SwapEffect                 = D3DSWAPEFFECT_DISCARD;
     p->FullScreen_RefreshRateInHz = 0;
-    p->PresentationInterval       = g_vsync ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE;
+    p->PresentationInterval       = g_vsync == 1 ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE;
     if (!p->hDeviceWindow) p->hDeviceWindow = g_hwnd;
 }
 
@@ -237,6 +238,139 @@ static HRESULT WINAPI Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p
     }
     if (SUCCEEDED(hr)) StyleWindow();
     return hr;
+}
+
+// ---------------------------------------------------------------- smart vsync (vsync=2)
+// Loads are one chunk per frame, so vsync doubles them. Gameplay without vsync tears and runs
+// uncapped. Fine, have both: the device runs with NO vsync, and outside of loads we wait for the
+// compositor (DwmFlush) after every Present, which is vsync in everything but name.
+// "Loading" = 2 MB+ read from .hip/.hop (level packs) in the last ~500 ms. Measured: real loads pull
+// 5-12 MB per 250 ms; gameplay keeps streaming the same files in 36 KB sips (occasional 1-2 MB
+// burst), and .MST audio/video is read nonstop, so neither counts. No Reset, nothing to rebuild.
+typedef HRESULT (WINAPI *PFN_DwmFlush)(void);
+typedef HANDLE (WINAPI *PFN_CreateFileA)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+typedef BOOL (WINAPI *PFN_ReadFile)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+typedef BOOL (WINAPI *PFN_ReadFileEx)(HANDLE, LPVOID, DWORD, LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE);
+typedef BOOL (WINAPI *PFN_CloseHandle)(HANDLE);
+typedef HRESULT (WINAPI *PFN_DevPresent)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+typedef HRESULT (WINAPI *PFN_ScPresent)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+
+static PFN_DwmFlush    g_dwmFlush = NULL;
+static PFN_CreateFileA g_realCreateFileA = NULL;
+static PFN_CreateFileW g_realCreateFileW = NULL;
+static PFN_ReadFile    g_realReadFile = NULL;
+static PFN_ReadFileEx  g_realReadFileEx = NULL;
+static PFN_CloseHandle g_realCloseHandle = NULL;
+static PFN_DevPresent  g_realDevPresent = NULL;
+static PFN_ScPresent   g_realScPresent = NULL;
+
+static PVOID volatile g_levelHandles[64];
+static volatile LONG  g_ioBytes = 0;      // .hip/.hop bytes in the current 250 ms bucket
+static LONG  g_ioPrev = 0;                // ...and in the previous one
+static DWORD g_ioBucket = 0;
+static bool g_loading = false;
+static DWORD g_loadStart = 0;
+
+static void TagHandle(HANDLE h)
+{
+    for (int i = 0; i < 64; ++i)
+        if (InterlockedCompareExchangePointer(&g_levelHandles[i], h, NULL) == NULL) return;
+}
+static bool IsTagged(HANDLE h)
+{
+    for (int i = 0; i < 64; ++i) if (g_levelHandles[i] == h) return true;
+    return false;
+}
+static void NoteRead(HANDLE h, DWORD n)
+{
+    if (h && IsTagged(h)) InterlockedExchangeAdd(&g_ioBytes, (LONG)n);
+}
+static bool LevelExtA(const char* n) { const char* e = n ? strrchr(n, '.') : NULL; return e && (!_stricmp(e, ".hip") || !_stricmp(e, ".hop")); }
+static bool LevelExtW(const wchar_t* n) { const wchar_t* e = n ? wcsrchr(n, L'.') : NULL; return e && (!_wcsicmp(e, L".hip") || !_wcsicmp(e, L".hop")); }
+
+static HANDLE WINAPI Hook_CreateFileA(LPCSTR n, DWORD a, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD cd, DWORD fl, HANDLE t)
+{
+    HANDLE h = g_realCreateFileA(n, a, sh, sa, cd, fl, t);
+    if (h != INVALID_HANDLE_VALUE && LevelExtA(n)) { TagHandle(h); Log("level file: %s", n); }
+    return h;
+}
+static HANDLE WINAPI Hook_CreateFileW(LPCWSTR n, DWORD a, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD cd, DWORD fl, HANDLE t)
+{
+    HANDLE h = g_realCreateFileW(n, a, sh, sa, cd, fl, t);
+    if (h != INVALID_HANDLE_VALUE && LevelExtW(n)) { TagHandle(h); Log("level file: %S", n); }
+    return h;
+}
+static BOOL WINAPI Hook_ReadFile(HANDLE h, LPVOID b, DWORD n, LPDWORD r, LPOVERLAPPED o)
+{
+    NoteRead(h, n);
+    return g_realReadFile(h, b, n, r, o);
+}
+static BOOL WINAPI Hook_ReadFileEx(HANDLE h, LPVOID b, DWORD n, LPOVERLAPPED o, LPOVERLAPPED_COMPLETION_ROUTINE cr)
+{
+    NoteRead(h, n);
+    return g_realReadFileEx(h, b, n, o, cr);
+}
+static BOOL WINAPI Hook_CloseHandle(HANDLE h)
+{
+    for (int i = 0; i < 64; ++i)   // handle values get recycled. don't tag some random file forever
+        if (g_levelHandles[i] == h) InterlockedCompareExchangePointer(&g_levelHandles[i], NULL, h);
+    return g_realCloseHandle(h);
+}
+
+static void AfterPresent()
+{
+    DWORD now = GetTickCount();
+    if (now - g_ioBucket >= 250) { g_ioPrev = InterlockedExchange(&g_ioBytes, 0); g_ioBucket = now; }
+    bool loading = (g_ioPrev + g_ioBytes) >= 2 * 1024 * 1024;
+    if (loading != g_loading) {
+        if (loading) g_loadStart = now;
+        else Log("load: vsync off for %lu ms", now - g_loadStart);
+        g_loading = loading;
+    }
+    if (!loading && g_dwmFlush) g_dwmFlush();
+}
+static HRESULT WINAPI Hook_DevPresent(IDirect3DDevice9* d, const RECT* a, const RECT* b, HWND h, const RGNDATA* r)
+{
+    HRESULT hr = g_realDevPresent(d, a, b, h, r);
+    AfterPresent();
+    return hr;
+}
+static HRESULT WINAPI Hook_ScPresent(IDirect3DSwapChain9* sc, const RECT* a, const RECT* b, HWND h, const RGNDATA* r, DWORD f)
+{
+    HRESULT hr = g_realScPresent(sc, a, b, h, r, f);
+    AfterPresent();
+    return hr;
+}
+
+static void* PatchVtable(void** vt, int i, void* hook)
+{
+    if (vt[i] == hook) return NULL;
+    DWORD old;
+    if (!VirtualProtect(&vt[i], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return NULL;
+    void* prev = vt[i];
+    vt[i] = hook;
+    VirtualProtect(&vt[i], sizeof(void*), old, &old);
+    return prev;
+}
+
+static void HookPresents(IDirect3DDevice9* dev)
+{
+    if (g_vsync != 2) return;
+    if (!g_dwmFlush) {
+        HMODULE dwm = LoadLibraryA("dwmapi.dll");
+        g_dwmFlush = dwm ? (PFN_DwmFlush)GetProcAddress(dwm, "DwmFlush") : NULL;
+    }
+    void* p = PatchVtable(*(void***)dev, 17, (void*)&Hook_DevPresent);
+    if (p) g_realDevPresent = (PFN_DevPresent)p;
+    // gameplay may present through the swap chain instead of the device. hook that too
+    IDirect3DSwapChain9* sc = NULL;
+    if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
+        p = PatchVtable(*(void***)sc, 3, (void*)&Hook_ScPresent);
+        if (p) g_realScPresent = (PFN_ScPresent)p;
+        sc->Release();
+    }
+    Log("smart vsync: dwm=%d dev=%d sc=%d", g_dwmFlush != NULL, g_realDevPresent != NULL, g_realScPresent != NULL);
 }
 
 static void HookDeviceReset(IDirect3DDevice9* dev)
@@ -304,7 +438,7 @@ public:
         HRESULT hr = g_realCreateDevice(inner, adapter, type, hFocus, flags, &p, out);
         Log("CreateDevice(windowed=%d %ux%u interval=0x%X) -> %ux%u windowed, hr=0x%08X",
             pp->Windowed, pp->BackBufferWidth, pp->BackBufferHeight, pp->PresentationInterval, g_w, g_h, hr);
-        if (SUCCEEDED(hr) && *out) { g_lastPP = p; HookDeviceReset(*out); }
+        if (SUCCEEDED(hr) && *out) { g_lastPP = p; HookDeviceReset(*out); HookPresents(*out); }
         return hr;
     }
 
@@ -407,6 +541,20 @@ static DWORD WINAPI InitThread(LPVOID)
     g_realGPA = (PFN_GetProcAddress)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetProcAddress");
     int ok = PatchIATByName(GetModuleHandleA(NULL), "KERNEL32.dll", "GetProcAddress", (void*)&Stub_GetProcAddress);
     Log("hook loaded (pid %lu), GetProcAddress hook: %s", GetCurrentProcessId(), ok ? "OK" : "FAILED");
+    if (g_vsync == 2) {
+        HMODULE exe = GetModuleHandleA(NULL), k32 = GetModuleHandleA("kernel32.dll");
+        g_realCreateFileA  = (PFN_CreateFileA)GetProcAddress(k32, "CreateFileA");
+        g_realCreateFileW  = (PFN_CreateFileW)GetProcAddress(k32, "CreateFileW");
+        g_realReadFile     = (PFN_ReadFile)GetProcAddress(k32, "ReadFile");
+        g_realReadFileEx   = (PFN_ReadFileEx)GetProcAddress(k32, "ReadFileEx");
+        g_realCloseHandle  = (PFN_CloseHandle)GetProcAddress(k32, "CloseHandle");
+        int n = PatchIATByName(exe, "KERNEL32.dll", "CreateFileA", (void*)&Hook_CreateFileA)
+              + PatchIATByName(exe, "KERNEL32.dll", "CreateFileW", (void*)&Hook_CreateFileW)
+              + PatchIATByName(exe, "KERNEL32.dll", "ReadFile",    (void*)&Hook_ReadFile)
+              + PatchIATByName(exe, "KERNEL32.dll", "ReadFileEx",  (void*)&Hook_ReadFileEx)
+              + PatchIATByName(exe, "KERNEL32.dll", "CloseHandle", (void*)&Hook_CloseHandle);
+        Log("smart vsync: %d/5 file hooks", n);
+    }
 
     AddVectoredExceptionHandler(1, VehHandler);
     CreateThread(NULL, 0, HotkeyThread, NULL, 0, NULL);

@@ -7,7 +7,10 @@ rotu-windowed - install
 4. Play.
 
 Window size: edit windowed.ini (width/height, 0 = auto).
-Vsync is off for faster loads. Want it on? vsync=1 in windowed.ini.
+Vsync (in windowed.ini):
+  vsync=0  off everywhere, fastest loads, uncapped FPS (default)
+  vsync=1  on everywhere, slow loads
+  vsync=2  on in gameplay, off while loading
 Game frozen? Ctrl+Alt+F12 kills it.
 To undo: delete binkw32.dll and rename binkw32_orig.dll back to binkw32.dll.
 

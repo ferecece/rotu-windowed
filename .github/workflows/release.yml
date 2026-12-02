@@ -49,3 +49,8 @@ jobs:
             3. Play.
 
             Undo: delete `binkw32.dll` and rename `binkw32_orig.dll` back. Window size lives in `windowed.ini`.
+
+            **Vsync** (`windowed.ini`). This game loads one chunk per frame, so vsync makes loads about twice as long. Pick one:
+            - `vsync=0` (default): off everywhere. Fastest loads, uncapped FPS in gameplay.
+            - `vsync=1`: on everywhere. Slow loads.
+            - `vsync=2`: on in gameplay, off while loading.
