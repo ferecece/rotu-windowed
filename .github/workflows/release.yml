@@ -1,0 +1,51 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_x86
+
+      - name: Build binkw32.dll
+        working-directory: src
+        shell: cmd
+        run: cl /nologo /O2 /MT /EHsc /W3 /LD windowed.cpp /link /DEF:binkw32.def /OUT:binkw32.dll /MACHINE:X86 /SUBSYSTEM:WINDOWS user32.lib advapi32.lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory pkg | Out-Null
+          Copy-Item src/binkw32.dll pkg/
+          Copy-Item dist/* pkg/
+          Compress-Archive pkg/* rotu-windowed.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rotu-windowed
+          path: pkg/
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: rotu-windowed.zip
+          body: |
+            1. In your game folder (where `INCROTU.exe` is), rename `binkw32.dll` to `binkw32_orig.dll`.
+            2. Copy `binkw32.dll` and `windowed.ini` from the zip into the game folder.
+            3. Play.
+
+            Undo: delete `binkw32.dll` and rename `binkw32_orig.dll` back. Window size lives in `windowed.ini`.
